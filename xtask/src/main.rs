@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
 
     let bindings = aya_tool::generate::generate(
         InputFile::Btf(PathBuf::from("/sys/kernel/btf/vmlinux")),
-        &["task_struct"],
+        &["task_struct", "file", "inode"],
         &[],
     )
     .context("BTF verisinden binding üretilemedi.")?;
