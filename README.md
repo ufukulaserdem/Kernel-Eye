@@ -4,7 +4,7 @@ Kernel-Eye is an experimental Linux runtime security agent built with Rust, Aya 
 
 **Research prototype · 0.1.0**
 
-The baseline eBPF object encodes the wrong offset for `task_struct.tgid` on Fedora kernel `7.3.9-300.fc45.x86_64`. Test only in a disposable VM with verified bindings and console recovery. [Compatibility finding](code_review.md#ke-009-kernel-bindings) · [Phase 0 checks](ROADMAP.md)
+At `327ba52`, the eBPF object’s offsets and access widths for `file.f_inode`, `inode.i_ino` and `task_struct.tgid` match host BTF on Fedora `7.3.9-300.fc45.x86_64`. Guest compatibility remains unverified. Test only in a disposable VM with console recovery. [KE-009](code_review.md#ke-009-kernel-bindings)
 
 ## Current implementation
 
@@ -51,11 +51,11 @@ cargo build --locked
 cargo build --release --locked
 ```
 
-The build uses [checked-in kernel bindings](kernel-eye-ebpf/src/bindings.rs). Regenerating them with [`cargo xtask`](xtask/src/main.rs) requires the `bpftool` and `bindgen` CLIs on `PATH`. The command overwrites the bindings using local kernel BTF and explicitly requests only `task_struct`.
+Builds use [checked-in bindings](kernel-eye-ebpf/src/bindings.rs). [`cargo xtask`](xtask/src/main.rs) overwrites them from the running kernel’s BTF, requesting `task_struct`, `file` and `inode`. Regeneration requires `bpftool` and `bindgen` on `PATH`.
 
 ### Build baseline
 
-The developer reported successful debug and release builds of `2e73aed` on 2026-12-17. Verifier acceptance, enforcement and recovery remain untested for this baseline.
+Locked debug and release builds passed at `327ba52`. Verifier acceptance, enforcement and recovery remain untested.
 
 | Component | Observed version |
 | --- | --- |
@@ -63,7 +63,7 @@ The developer reported successful debug and release builds of `2e73aed` on 2026-
 | Rust | Stable `1.99.0`, nightly `1.102.0-nightly` (`09a4ad6b6`) with `rust-src` |
 | BPF linker | `0.13.0` |
 | [Aya dependencies](Cargo.lock) | `aya 0.13.2`, `aya-ebpf 0.1.2` and `aya-build 0.1.3` at `98960db1` |
-| Binding generator | `aya-tool 0.1.0` at `bddbcfbf` |
+| Binding generator | `aya-tool 0.1.0` at `bddbcfbf`, `bindgen-cli 0.72.1` |
 
 ## Runtime prerequisites
 

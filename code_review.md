@@ -10,10 +10,10 @@ Reviewed [`ff7ec9d`](https://github.com/ufukulaserdem/Kernel-Eye/tree/ff7ec9d2bf
 
 | ID | Priority | Classification | Evidence at baseline |
 | --- | --- | --- | --- |
-| KE-001 | P0 | Caller identity defect | The [helper](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/helpers.c#L211-L219) returns TGID in the upper 32 bits and TID in the lower 32. [Events][event-fields] swap them. [`file_open`][whitelist-lookup] uses TID as the whitelist key. [`task_kill`][signal-policy] and [`ptrace_access_check`][ptrace-policy] compare the caller's TID with the agent's TGID. |
+| KE-001 | P0 | Caller identity defect | The [helper](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/helpers.c#L225-L233) returns TGID in the upper 32 bits and TID in the lower 32. [Events][event-fields] swap them. [`file_open`][whitelist-lookup] uses TID as the whitelist key. [`task_kill`][signal-policy] and [`ptrace_access_check`][ptrace-policy] compare the caller's TID with the agent's TGID. |
 | KE-002 | P0 | [Compatibility risk](#ke-002-lsm-return-values) | Three integer-returning hooks ignore the trailing return value. Stacking behavior needs target-specific verification. |
 | KE-003 | P0 | File identity limitation | [Policy keys][policy-keys] use only the inode number. Different filesystems can reuse the same number, and path replacement can change the inode. |
-| KE-004 | P0 | Task lifecycle defect | [Cleanup][task-cleanup] attempts to delete a group entry for each freed task. A worker can exit while its group still runs. [Kernel task teardown](https://github.com/torvalds/linux/blob/v7.3/kernel/fork.c#L736-L756) |
+| KE-004 | P0 | Task lifecycle defect | [Cleanup][task-cleanup] attempts to delete a group entry for each freed task. A worker can exit while its group still runs. [Kernel task teardown](https://github.com/torvalds/linux/blob/v7.3/kernel/fork.c#L782-L798) |
 | KE-005 | P0 | [Event ABI risk](#ke-005-event-layout) | The record passed to the ring buffer contains four bytes of implicit padding. |
 | KE-006 | P1 | Event loss accounting defect | [Event emission][event-output] discards the result of `EVENTS.output`, leaving delivery failures uncounted. |
 | KE-007 | P1 | Serialization defect | [Log output][stdout] interpolates process-controlled `comm` directly into JSON. |
@@ -34,7 +34,7 @@ Reviewed [`ff7ec9d`](https://github.com/ufukulaserdem/Kernel-Eye/tree/ff7ec9d2bf
 
 `file_open`, `task_kill` and `ptrace_access_check` read only argument zero. The [kernel example](https://docs.kernel.org/bpf/prog_lsm.html) preserves a previous nonzero return value. The `task_free` hook returns `void`.
 
-Upstream Linux v7.3 uses `BPF_TRAMP_MODIFY_RETURN` for integer-returning BPF LSM MAC hooks. On x86, a nonzero result skips subsequent modify-return programs. Whether a prior denial can be overridden on the guest remains unverified. [Trampoline selection](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/trampoline.c#L796-L803) · [x86 control flow](https://github.com/torvalds/linux/blob/v7.3/arch/x86/net/bpf_jit_comp.c#L3179-L3196)
+Upstream Linux v7.3 uses `BPF_TRAMP_MODIFY_RETURN` for integer-returning BPF LSM MAC hooks. On x86, a nonzero result skips subsequent modify-return programs. Whether a prior denial can be overridden on the guest remains unverified. [Trampoline selection](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/trampoline.c#L849-L856) · [x86 control flow](https://github.com/torvalds/linux/blob/v7.3/arch/x86/net/bpf_jit_comp.c#L3379-L3395)
 
 ## KE-005 Event layout
 
@@ -50,6 +50,8 @@ The [reader][reader] accepts oversized records and uses `read_unaligned` indepen
 
 ## KE-009 Kernel bindings
 
+### Baseline evidence at `ff7ec9d`
+
 The debug and release daemons embed the same eBPF object (SHA-256 prefix `91d2a6a26c26`). The table compares `llvm-objdump -d` and DWARF with `bpftool btf dump file /sys/kernel/btf/vmlinux format raw` on Fedora `7.3.9-300.fc45.x86_64`. BTF bit offsets are divided by eight.
 
 | Field | Object offset (bytes) | Kernel offset (bytes) | Access width (bytes) | Affected hooks |
@@ -60,21 +62,27 @@ The debug and release daemons embed the same eBPF object (SHA-256 prefix `91d2a6
 
 Aya uses BTF to identify the hook. The ELF `.BTF.ext` header reports `core_relo_len = 0`, leaving Aya without CO-RE records to adjust the field offsets. [BTF format](https://docs.kernel.org/bpf/btf.html) · [Aya relocation loop](https://github.com/aya-rs/aya/blob/98960db18a01fe4fa932423e22a712b37d21b03a/aya-obj/src/btf/relocation.rs#L221-L228)
 
+### Host remediation and verification at `327ba52` — P0 open
+
+`xtask` now requests `task_struct`, `file` and `inode`. Regenerating `bindings.rs` from the Fedora host BTF reproduced the committed file byte for byte.
+
+The locked debug and release builds embed identical eBPF bytes (SHA-256 `c73e4f5fd6876da4cd5a0a4852a016aa58fc9f2ca3c2ebf18985185649512308`). Disassembly confirms that `task_kill`, `ptrace_access_check` and `task_free` read `task_struct.tgid` at byte offset 2940 with a 4-byte load. Both `file_open` reads retain their original offsets and widths. All five reads match host BTF.
+
+The object still has `core_relo_len = 0`. No program was loaded or attached. Guest compatibility and cross-kernel portability remain unverified.
+
 ## KE-018 Shutdown and recovery
 
-- The [signal policy][signal-policy] checks caller identity for self-signaling. It lacks an exception for the trusted administrator in the proposed threat model.
+- The [signal policy][signal-policy] checks caller identity for self-signaling. It lacks an exception for the trusted administrator in the threat model.
 - The [shutdown branch][shutdown] ignores the result of `ctrl_c()`. On listener registration failure it logs Ctrl+C and returns `Ok(())`. [Tokio 1.50.0](https://github.com/tokio-rs/tokio/blob/tokio-1.50.0/tokio/src/signal/ctrl_c.rs#L57-L60)
 - A stdout write error can trigger a panic in the [event logger][stdout]. Daemon exit can end enforcement when the last references to its unpinned links close. [Rust `println!`](https://doc.rust-lang.org/std/macro.println.html#panics)
 
 ## Kernel and Aya behavior
 
 - Aya releases managed links on owner drop. Verify normal detach and crash recovery in the VM. [Aya link ownership](https://github.com/aya-rs/aya/blob/98960db18a01fe4fa932423e22a712b37d21b03a/aya/src/programs/links.rs#L99-L112) · [FD lifetime](https://github.com/aya-rs/aya/blob/98960db18a01fe4fa932423e22a712b37d21b03a/aya/src/programs/links.rs#L306-L320)
-- `process_vm_readv` and `process_vm_writev` use `mm_access` with `PTRACE_MODE_ATTACH_REALCREDS`. Reaching the LSM hook depends on the access path and credentials. [Memory access](https://github.com/torvalds/linux/blob/v7.3/mm/process_vm_access.c#L190) · [Ptrace checks](https://github.com/torvalds/linux/blob/v7.3/kernel/ptrace.c#L303-L347)
-- The 512 KiB ring buffer capacity comes from the map's `max_entries`. The kernel checks page alignment and a power-of-two size. [Ring buffer allocation](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/ringbuf.c#L183-L199)
+- `process_vm_readv` and `process_vm_writev` use `mm_access` with `PTRACE_MODE_ATTACH_REALCREDS`. Reaching the LSM hook depends on the access path and credentials. [Memory access](https://github.com/torvalds/linux/blob/v7.3/mm/process_vm_access.c#L203) · [Ptrace checks](https://github.com/torvalds/linux/blob/v7.3/kernel/ptrace.c#L305-L372)
+- The 512 KiB ring buffer capacity comes from the map's `max_entries`. The kernel checks page alignment and a power-of-two size. [Ring buffer allocation](https://github.com/torvalds/linux/blob/v7.3/kernel/bpf/ringbuf.c#L208-L211)
 
 ## KE-014 Minimum threat model
-
-Proposed scope for the first VM tests, pending review.
 
 - Trust the guest kernel, the agent and the administrator controlling BPF. Treat other local processes and their event data as untrusted.
 - Evaluate opens of selected file objects, external signals and ptrace access checks targeting the agent. Use the initial PID and mount namespaces.
