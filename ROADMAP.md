@@ -4,14 +4,17 @@ Track findings in the [engineering audit](code_review.md). Prioritize policy cor
 
 ## Phase 0 — Baseline and safety
 
-- [x] Record the `2e73aed` baseline, developer-reported locked builds and `develop` upstream.
-- [ ] Review the updated documentation and agree on the [minimum threat model](code_review.md#ke-014-minimum-threat-model) (KE-014).
+- [x] Record audit baseline `ffee2da` and verify branch ancestry and upstreams.
+- [x] Review the documentation and agree on the [minimum threat model](code_review.md#ke-014-minimum-threat-model) (KE-014).
+- [x] **KE-009 (host)** — Verify all five reads in both locked builds against [host BTF](code_review.md#ke-009-kernel-bindings) at `f717ced`.
 - [ ] **KE-018** — Test console access and snapshot recovery in a disposable VM. Check for `bpf` in the active LSM list, readable guest BTF and the privileges required to load and attach BPF LSM programs.
-- [ ] **KE-009 (P0)** — Before loading, compare the eBPF object's offsets and access widths for `file.f_inode`, `inode.i_ino` and `task_struct.tgid` with guest BTF. Record the object hash, guest kernel, architecture and results. Stop on any mismatch. Repeat whenever the object or guest kernel changes. [Baseline comparison](code_review.md#ke-009-kernel-bindings)
-- [ ] After the binding check, load each program in the VM without attaching it. Record verifier results and diagnostics per hook. A rejection blocks the affected runtime tests.
-- [ ] **KE-012** — Prepare a VM test harness that can populate the protected file and TGID whitelist maps before attachment. Add and run a regression test with every fix.
+- [ ] **KE-009 (P0, guest)** — Before loading, match all five reads of `file.f_inode`, `inode.i_ino` and `task_struct.tgid` against guest BTF. Record the tested object's SHA-256, guest kernel, architecture and per-hook offsets and widths. Stop on missing evidence or mismatch. Repeat if the object or kernel changes. A match covers only this pair.
+- [ ] **KE-012** — Prepare a VM harness with independent load and attach steps. Require a successful detached control with the same target, credentials and security policies. Use a temporary file for open tests.
+- [ ] After the guest check, load each program independently without attaching it. Record the result and diagnostics per hook. Distinguish verifier rejection from setup failures.
 
-**Exit** — Scope is agreed, the VM is recoverable, bindings match the guest, verifier results are recorded and the harness is ready. Run enforcement tests only in the VM.
+**Exit** — Recovery and guest checks pass, the harness runs the detached control successfully and each program has a verifier result. Record blocked tests and their dependencies.
+
+**Runtime tests** — In the VM, initialize the required maps and event reader before attaching only the accepted hooks needed for each test. Capture syscall results and events. Verify detach and cleanup even on failure. Add and run a regression test for each fix. Block only tests that depend on a rejected hook until it passes verification.
 
 ## Phase 1 — Kernel correctness
 
@@ -26,7 +29,7 @@ Track findings in the [engineering audit](code_review.md). Prioritize policy cor
   Denial events must show distinct `pid == gettid()` values and a shared `tgid == getpid()`.
 
 - [ ] **KE-004** — Preserve the whitelist entry on worker exit. Remove it on group exit and verify that PID reuse grants no inherited access.
-- [ ] **KE-005** — Version the event ABI. Verify that every transmitted byte is initialized. Assert size, alignment and offsets on both targets. Reject malformed or incompatible records. Prioritize this fix if verifier diagnostics identify uninitialized event bytes.
+- [ ] **KE-005** — Version the event ABI. Verify that every transmitted byte is initialized. Assert size, alignment and offsets on both targets. Reject malformed or incompatible records. If verifier logs identify uninitialized event bytes, prioritize KE-005 and repeat the guest and verifier checks before retrying affected tests.
 - [ ] **KE-002** — Test allow/allow and allow/deny pairs in both attachment orders on each integer-returning hook. Record which programs ran and in what order. Two allows must succeed. A denial must stand even if the next program is skipped.
 - [ ] **KE-003** — Verify that protection follows the file object across hard links and renames. A replacement object or a matching inode number on another filesystem must not inherit protection.
 
