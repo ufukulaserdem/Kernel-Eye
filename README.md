@@ -1,146 +1,58 @@
-# Kernel-Eye: eBPF/LSM Security Agent
+# Kernel-Eye
 
-![Linux](https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)
-![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
-![Security](https://img.shields.io/badge/Security-eBPF-red?style=for-the-badge)
+Kernel-Eye is an experimental Linux security agent written in Rust. It uses eBPF programs attached to Linux Security Module (LSM) hooks to control file opens and restrict access to the agent process. A userspace daemon built with Aya and Tokio reports denial events.
 
-**Kernel-Eye** is a Linux Endpoint Detection and Response (EDR) agent built with `no_std` Rust, eBPF, and LSM hooks. It provides kernel-level policy enforcement, anti-tamper self-protection, and high-throughput SIEM-ready telemetry — all without kernel modules.
+[Engineering audit](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md) · [Threat model](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md#ke-014-minimum-threat-model) · [Roadmap](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/ROADMAP.md)
 
-## Core Capabilities
+> [!WARNING]
+> Test only in a disposable VM with console access and a tested recovery snapshot. The checked-in bindings can differ from the running kernel’s memory layout. Verify the eBPF object against the target kernel before loading it.
 
-| Hook | Function | Mechanism | Status |
-| :--- | :--- | :--- | :--- |
-| `file_open` | Block unauthorized access to sensitive files (`/etc/shadow`, `/etc/sudoers`, `/root/.ssh/*`) | LSM deny (`-EPERM`) with inode-based lookup | ✅ Implemented |
-| `task_kill` | Prevent external processes from killing the agent | LSM deny (`-EPERM`) via TGID comparison | ✅ Implemented |
-| `task_free` | Process exit telemetry & whitelist garbage collection | Ring Buffer event stream | ✅ Implemented (Disabled by default to reduce log noise) |
+## How it works
 
-## Architecture
+The [daemon](kernel-eye/src/main.rs) resolves a fixed list of paths, including `/etc/shadow` and `/etc/sudoers`, to inode numbers at startup. The [eBPF programs](kernel-eye-ebpf/src/main.rs) consult shared maps to make access decisions.
 
-Kernel-Eye uses a **split-architecture** model with three Rust crates:
-
-- **`kernel-eye-ebpf`** — `#![no_std]` eBPF programs compiled to BPF bytecode. Contains the LSM hook implementations and all kernel-side decision logic.
-- **`kernel-eye`** — Async Rust daemon (Tokio) that loads the eBPF programs, populates policy maps, and streams telemetry from the Ring Buffer as structured JSON.
-- **`kernel-eye-common`** — `#[repr(C)]` aligned data structures shared between kernel and user space.
+| LSM hook | Intended behavior |
+| --- | --- |
+| `file_open` | Deny opens of protected inodes unless the calling process is on the allowlist. |
+| `task_kill` | Restrict signals sent to the agent by other processes. |
+| `ptrace_access_check` | Restrict access to the agent when the kernel performs a ptrace access check. |
+| `task_free` | Remove the task’s thread group ID from the allowlist. Exit events are disabled. |
 
 ```mermaid
-flowchart TB
-  subgraph UserSpace["User Space (Async Tokio Daemon)"]
-    U1[Kernel-Eye Agent]
-    U2[Map Populator]
-    U3[JSON Telemetry Logger]
-  end
-
-  subgraph Maps["eBPF Maps (O(1) Decision Engine)"]
-    M1["PROTECTED_INODES\n(HashMap<u64, u8>)"]
-    M2["WHITELIST_PIDS\n(HashMap<u32, u8>)"]
-    M3["AGENT_TGID\n(Array<u32>)"]
-  end
-
-  subgraph Kernel["Kernel Space (LSM Enforcement)"]
-    K1["LSM file_open\n(Block -EPERM)"]
-    K2["LSM task_kill\n(Anti-Tamper)"]
-    K3["LSM task_free\n(Telemetry)"]
-    R1["Ring Buffer\n(256 KB)"]
-  end
-
-  U2 -->|"stat() → inode"| M1
-  U2 -->|"Agent PID"| M2
-  U2 -->|"Agent TGID"| M3
-
-  K1 -->|Lookup| M1
-  K1 -->|Lookup| M2
-  K2 -->|Lookup| M3
-
-  K1 -->|Event| R1
-  K2 -->|Event| R1
-  K3 -->|Event| R1
-  R1 -->|Poll| U1
-  U1 -->|Format| U3
-
-  U1 -.->|Attach| K1
-  U1 -.->|Attach| K2
-  U1 -.->|Attach| K3
+flowchart LR
+    D["Rust daemon"] -->|Populates| M["Policy maps"]
+    H["BPF LSM hooks"] -->|Read and update| M
+    H -->|Denial events| R["512 KiB ring buffer"]
+    R -->|Event records| D
+    D -->|Logs| S["stdout"]
 ```
 
-## Detection Logic
+## Known limitations
 
-| Alert Type | Trigger Condition | Severity | Action |
-| :--- | :--- | :--- | :--- |
-| **FILE_ACCESS** | Unauthorized `open()` on protected files (`/etc/shadow`, etc.) | CRITICAL | **LSM Block (-EPERM)** |
-| **SECURITY_TAMPERING** | External process sends kill signal to agent PID | CRITICAL | **LSM Block (-EPERM)** |
-| **PROCESS_EXIT** | Any process exits (task_free) | INFO | **Ring Buffer Telemetry** *(Disabled by default)* |
+- Replacing a file can leave its new inode unprotected. Inode numbers can also collide across filesystems.
+- Some checks use a thread ID where the policy expects a process ID. A worker thread can receive a different decision from its group leader.
+- The daemon attaches hooks before it initializes the policy maps and event reader.
+- A full ring buffer can drop events. Unescaped process names can produce invalid JSON.
 
-## Prerequisites
+## Build
 
-- **Linux Kernel 5.8+** (required for Ring Buffers and LSM BPF)
-- **BTF enabled** (`CONFIG_DEBUG_INFO_BTF=y`) — check: `ls /sys/kernel/btf/vmlinux`
-- **LSM BPF enabled** — check: `cat /sys/kernel/security/lsm` should include `bpf`
-- **Rust Nightly Toolchain** + `bpf-linker`
+Use stable Rust on Linux with [`bpf-linker` 0.13.0](https://github.com/aya-rs/bpf-linker/releases) on `PATH`. The [build script](kernel-eye/build.rs) uses nightly Rust to compile the eBPF programs.
 
-```bash
+```sh
 rustup toolchain install nightly --component rust-src
-cargo install bpf-linker
+cargo build --locked
+cargo build --release --locked
 ```
 
-## Build & Run
+Both builds use the [checked-in bindings](kernel-eye-ebpf/src/bindings.rs). Running [`cargo xtask`](xtask/src/main.rs) overwrites them using the local kernel’s BTF.
 
-**1. Generate kernel struct bindings (first time / after kernel update):**
-```bash
-cargo xtask
-```
+## Before loading
 
-**2. Build the project:**
-```bash
-cargo build
-```
-
-**3. Run the agent (root required for eBPF):**
-```bash
-RUST_LOG=info sudo -E ./target/debug/kernel-eye
-```
-
-## Log Output (SIEM-Ready JSON)
-
-```json
-{"severity":"CRITICAL","event_type":"FILE_ACCESS","action":"BLOCKED","pid":4512,"tgid":4512,"uid":1000,"ino":1835022,"comm":"cat","label":"file_open:BLOCKED"}
-{"severity":"CRITICAL","event_type":"SECURITY_TAMPERING","action":"BLOCKED","pid":5001,"tgid":5001,"uid":1000,"ino":0,"comm":"kill","label":"task_kill:BLOCKED"}
-{"severity":"INFO","event_type":"PROCESS_EXIT","action":"MONITOR","pid":4512,"tgid":4512,"uid":1000,"ino":0,"comm":"cat","label":"task_free"}
-```
-
-## Project Structure
-
-```
-Kernel-Eye/
-├── kernel-eye/              # User-space async daemon
-│   ├── src/main.rs          # Tokio event loop, map population, JSON logging
-│   └── build.rs             # eBPF compilation via aya-build
-├── kernel-eye-ebpf/         # Kernel-space eBPF programs (no_std)
-│   ├── src/main.rs          # LSM hooks: file_open, task_kill, task_free
-│   └── src/bindings.rs      # Auto-generated kernel struct bindings
-├── kernel-eye-common/       # Shared #[repr(C)] types
-│   └── src/lib.rs           # EventData, constants
-└── xtask/                   # Build tooling (BTF binding generation)
-    └── src/main.rs
-```
-
-## Roadmap
-
-- [ ] `memfd_create` tracepoint for fileless malware detection
-- [ ] TOML-based configuration for protected paths and whitelist
-- [ ] `serde_json` for proper JSON serialization
-- [ ] Network socket monitoring via `socket_connect` LSM hook
-- [ ] Integration tests with automated eBPF loading
-- [ ] CI pipeline with kernel-enabled runner
-
-## Author & Contact
-
-**Ufuk Ulaş Erdem** - 3rd-year CS Student & System Security Researcher
-
-- LinkedIn: [Ufuk Ulaş Erdem](https://www.linkedin.com/in/ufukulaserdem)
-- Email: mainufukulaserdem@gmail.com
+- Confirm that `/sys/kernel/security/lsm` lists `bpf` and that the guest exposes readable BTF at `/sys/kernel/btf/vmlinux`.
+- Compare field offsets and access widths in the compiled object with the guest BTF. Repeat the [compatibility checks](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md#ke-009-kernel-bindings) whenever the object or kernel changes. Stop if any read differs or cannot be verified.
+- Check the loader’s privileges and test each program independently before attaching any hooks. Follow the [Phase 0 checks](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/ROADMAP.md#phase-0--baseline-and-safety).
 
 ## License
 
-This project is multi-licensed to comply with eBPF ecosystem standards:
-* **User-Space Control Plane:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
-* **eBPF Kernel Programs:** Licensed under [GPL-2.0](LICENSE-GPL2) to comply with Linux kernel helper restrictions.
+The daemon, [shared types](kernel-eye-common/src/lib.rs) and `xtask` use [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+The eBPF programs use [GPL-2.0](LICENSE-GPL2).
