@@ -1,85 +1,58 @@
 # Kernel-Eye
 
-Kernel-Eye is an experimental Linux runtime security agent built with Rust, Aya and BPF LSM. It evaluates file and process access in the kernel and reports denial events to a Tokio daemon.
+Kernel-Eye is an experimental Linux security agent written in Rust. It uses eBPF programs attached to Linux Security Module (LSM) hooks to control file opens and restrict access to the agent process. A userspace daemon built with Aya and Tokio reports denial events.
 
-**Research prototype · 0.1.0**
+[Engineering audit](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md) · [Threat model](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md#ke-014-minimum-threat-model) · [Roadmap](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/ROADMAP.md)
 
-At `327ba52`, the eBPF object’s offsets and access widths for `file.f_inode`, `inode.i_ino` and `task_struct.tgid` match host BTF on Fedora `7.3.9-300.fc45.x86_64`. Guest compatibility remains unverified. Test only in a disposable VM with console recovery. [KE-009](code_review.md#ke-009-kernel-bindings)
+> [!WARNING]
+> Test only in a disposable VM with console access and a tested recovery snapshot. The checked-in bindings can differ from the running kernel’s memory layout. Verify the eBPF object against the target kernel before loading it.
 
-## Current implementation
+## How it works
 
-| LSM hook | Intended policy or action |
+The [daemon](kernel-eye/src/main.rs) resolves a fixed list of paths, including `/etc/shadow` and `/etc/sudoers`, to inode numbers at startup. The [eBPF programs](kernel-eye-ebpf/src/main.rs) consult shared maps to make access decisions.
+
+| LSM hook | Intended behavior |
 | --- | --- |
-| `file_open` | Deny opens of protected inodes unless the caller's TGID is whitelisted. |
-| `task_kill` | Restrict signals from other processes to the agent. |
-| `ptrace_access_check` | Restrict access to the agent when the kernel invokes a ptrace access check. |
-| `task_free` | Attempt whitelist cleanup on task destruction. Exit telemetry is disabled. |
-
-The [daemon](kernel-eye/src/main.rs) attaches the [eBPF hooks](kernel-eye-ebpf/src/main.rs) before populating the policy maps. It whitelists itself and looks up `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/root/.ssh/authorized_keys` and `/root/.ssh/id_rsa` at startup.
+| `file_open` | Deny opens of protected inodes unless the calling process is on the allowlist. |
+| `task_kill` | Restrict signals sent to the agent by other processes. |
+| `ptrace_access_check` | Restrict access to the agent when the kernel performs a ptrace access check. |
+| `task_free` | Remove the task’s thread group ID from the allowlist. Exit events are disabled. |
 
 ```mermaid
 flowchart LR
-    D["Rust / Aya / Tokio"] -->|Attach| H["BPF LSM hooks"]
-    D -->|Populate| M["AGENT_TGID, WHITELIST_PIDS, PROTECTED_INODES"]
-    H -->|Lookup and cleanup| M
-    H -->|Denial events| R["EVENTS · 512 KiB ring buffer"]
-    R -->|Poll| D
-    D -->|Log| S["stdout"]
+    D["Rust daemon"] -->|Populates| M["Policy maps"]
+    H["BPF LSM hooks"] -->|Read and update| M
+    H -->|Denial events| R["512 KiB ring buffer"]
+    R -->|Event records| D
+    D -->|Logs| S["stdout"]
 ```
 
-The daemon decodes [shared event records](kernel-eye-common/src/lib.rs) and prints JSON-like lines. A full ring buffer can silently lose events, and unescaped process names can produce invalid JSON. [Engineering audit](code_review.md)
+## Known limitations
 
-## Workspace
-
-| Member | Responsibility |
-| --- | --- |
-| `kernel-eye` | Userspace daemon, BPF loading and attachment, policy setup and event consumption |
-| `kernel-eye-ebpf` | `no_std` LSM hooks, maps and kernel-side policy decisions |
-| `kernel-eye-common` | Shared event ABI and constants |
-| `xtask` | Rust binding generation from kernel BTF |
+- Replacing a file can leave its new inode unprotected. Inode numbers can also collide across filesystems.
+- Some checks use a thread ID where the policy expects a process ID. A worker thread can receive a different decision from its group leader.
+- The daemon attaches hooks before it initializes the policy maps and event reader.
+- A full ring buffer can drop events. Unescaped process names can produce invalid JSON.
 
 ## Build
 
-Use stable Rust on Linux for the daemon. The [build script](kernel-eye/build.rs) uses Aya's floating `nightly` toolchain for the nested eBPF build.
-
-Install `bpf-linker` 0.13.0 on `PATH` from [upstream releases](https://github.com/aya-rs/bpf-linker/releases) or run `cargo binstall bpf-linker --version 0.13.0` if you have `cargo-binstall`.
+Use stable Rust on Linux with [`bpf-linker` 0.13.0](https://github.com/aya-rs/bpf-linker/releases) on `PATH`. The [build script](kernel-eye/build.rs) uses nightly Rust to compile the eBPF programs.
 
 ```sh
 rustup toolchain install nightly --component rust-src
-bpf-linker --version
 cargo build --locked
 cargo build --release --locked
 ```
 
-Builds use [checked-in bindings](kernel-eye-ebpf/src/bindings.rs). [`cargo xtask`](xtask/src/main.rs) overwrites them from the running kernel’s BTF, requesting `task_struct`, `file` and `inode`. Regeneration requires `bpftool` and `bindgen` on `PATH`.
+Both builds use the [checked-in bindings](kernel-eye-ebpf/src/bindings.rs). Running [`cargo xtask`](xtask/src/main.rs) overwrites them using the local kernel’s BTF.
 
-### Build baseline
+## Before loading
 
-Locked debug and release builds passed at `327ba52`. Verifier acceptance, enforcement and recovery remain untested.
-
-| Component | Observed version |
-| --- | --- |
-| Host | Fedora 45, x86_64, `7.3.9-300.fc45.x86_64` |
-| Rust | Stable `1.99.0`, nightly `1.102.0-nightly` (`09a4ad6b6`) with `rust-src` |
-| BPF linker | `0.13.0` |
-| [Aya dependencies](Cargo.lock) | `aya 0.13.2`, `aya-ebpf 0.1.2` and `aya-build 0.1.3` at `98960db1` |
-| Binding generator | `aya-tool 0.1.0` at `bddbcfbf`, `bindgen-cli 0.72.1` |
-
-## Runtime prerequisites
-
-- A disposable Linux VM with a snapshot and working console recovery.
-- `bpf` in the guest's active LSM list at `/sys/kernel/security/lsm`.
-- Readable guest kernel BTF at `/sys/kernel/btf/vmlinux`.
-- Field offsets and access widths verified against guest BTF before loading. [Phase 0 checks](ROADMAP.md)
-- Privileges to load and attach BPF LSM programs in the guest.
-
-## Author
-
-Ufuk Ulaş Erdem — [GitHub](https://github.com/ufukulaserdem) · [LinkedIn](https://www.linkedin.com/in/ufukulaserdem)
+- Confirm that `/sys/kernel/security/lsm` lists `bpf` and that the guest exposes readable BTF at `/sys/kernel/btf/vmlinux`.
+- Compare field offsets and access widths in the compiled object with the guest BTF. Repeat the [compatibility checks](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/code_review.md#ke-009-kernel-bindings) whenever the object or kernel changes. Stop if any read differs or cannot be verified.
+- Check the loader’s privileges and test each program independently before attaching any hooks. Follow the [Phase 0 checks](https://github.com/ufukulaserdem/Kernel-Eye/blob/develop/ROADMAP.md#phase-0--baseline-and-safety).
 
 ## License
 
-The daemon, common crate and `xtask` inherit [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
-The eBPF kernel programs are licensed under [GPL-2.0](LICENSE-GPL2).
-
-The [eBPF manifest](kernel-eye-ebpf/Cargo.toml) omits license metadata. When the ELF object lacks a `license` section, [Aya uses `GPL` by default](https://github.com/aya-rs/aya/blob/98960db18a01fe4fa932423e22a712b37d21b03a/aya-obj/src/obj.rs#L456-L460).
+The daemon, [shared types](kernel-eye-common/src/lib.rs) and `xtask` use [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+The eBPF programs use [GPL-2.0](LICENSE-GPL2).
